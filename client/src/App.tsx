@@ -15,12 +15,14 @@ import type {
   ProjectsListing,
   SelectionCountResult,
   WordCountResult,
+  FsBrowseResult,
   ServerMessage,
 } from "@offleaf/shared";
 import { api, OffLeafSocket } from "./api";
 import SplitPane from "./components/SplitPane";
 import FileTree from "./components/FileTree";
 import Outline from "./components/Outline";
+import DocTabs from "./components/DocTabs";
 import Editor, { type EditorHandle, type EditorDiagnostic } from "./editor/Editor";
 import PdfView, { type PdfHandle } from "./preview/PdfView";
 import VisualView from "./visual/VisualView";
@@ -31,14 +33,38 @@ import { harvestKeys } from "./editor/latex";
 
 type Status = CompileState | "idle";
 
+/** Basename without the .tex extension, e.g. "si_figures.tex" -> "si_figures". */
+const baseNoExt = (file: string): string => file.replace(/\.tex$/, "");
+
+/**
+ * One PDF preview tab = one compiled document. Each tracks its own compile
+ * state/log/PDF independently, so switching tabs shows the last thing that
+ * document compiled to without needing to recompile it.
+ */
+interface DocTab {
+  file: string;
+  label: string;
+  status: Status;
+  logs: LogEntry[];
+  pdfUrl: string | null;
+  jobId: string | null;
+  /** This document's own word count (texcount runs on source, not the PDF —
+   *  independent of whether it's been compiled yet). */
+  docCount: (WordCountResult & { engine: string }) | null;
+}
+
 export default function App() {
   const [project, setProject] = useState<ProjectInfo | null>(null);
   const [activePath, setActivePath] = useState("");
   const [content, setContent] = useState("");
   const [engine, setEngine] = useState<LatexEngine>("pdflatex");
-  const [status, setStatus] = useState<Status>("idle");
-  const [logs, setLogs] = useState<LogEntry[]>([]);
-  const [pdfUrl, setPdfUrl] = useState<string | null>(null);
+  const [tabs, setTabs] = useState<DocTab[]>([]);
+  const [activeTab, setActiveTab] = useState(0);
+  const activeDoc = tabs[activeTab] as DocTab | undefined;
+  const status: Status = activeDoc?.status ?? "idle";
+  const logs: LogEntry[] = activeDoc?.logs ?? [];
+  const pdfUrl: string | null = activeDoc?.pdfUrl ?? null;
+  const docCount = activeDoc?.docCount ?? null;
   /** What the middle pane shows; the PDF stays on the right regardless. */
   const [leftView, setLeftView] = useState<"code" | "visual">("code");
   const [showReadAloud, setShowReadAloud] = useState(false);
@@ -48,7 +74,8 @@ export default function App() {
   const [openPath, setOpenPath] = useState("");
   const [openError, setOpenError] = useState("");
   const [projList, setProjList] = useState<ProjectsListing | null>(null);
-  const [docCount, setDocCount] = useState<(WordCountResult & { engine: string }) | null>(null);
+  const [browse, setBrowse] = useState<FsBrowseResult | null>(null);
+  const [browseError, setBrowseError] = useState("");
   const [selCount, setSelCount] = useState<SelectionCountResult | null>(null);
   const [cursor, setCursor] = useState({ line: 1, col: 1 });
   const [activeSeg, setActiveSeg] = useState<number | null>(null);
@@ -69,7 +96,10 @@ export default function App() {
   projectRef.current = project;
   const cursorRef = useRef(cursor);
   cursorRef.current = cursor;
-  const jobRef = useRef<string | null>(null);
+  const tabsRef = useRef<DocTab[]>([]);
+  tabsRef.current = tabs;
+  const activeTabRef = useRef(0);
+  activeTabRef.current = activeTab;
 
   const isTex = activePath.endsWith(".tex");
   const source = isTex ? content : "";
@@ -100,6 +130,18 @@ export default function App() {
       const proj = await api.getProject();
       setProject(proj);
       setEngine(proj.engine);
+      setTabs([
+        {
+          file: proj.mainFile,
+          label: baseNoExt(proj.mainFile),
+          status: "idle",
+          logs: [],
+          pdfUrl: null,
+          jobId: null,
+          docCount: null,
+        },
+      ]);
+      setActiveTab(0);
       await openFile(proj.mainFile);
       refreshDocCount(proj.mainFile);
       harvestProjectKeys(proj);
@@ -116,19 +158,44 @@ export default function App() {
 
   const handlerRef = useRef<(msg: ServerMessage) => void>(() => {});
   handlerRef.current = (msg: ServerMessage) => {
+    if (msg.type !== "compile:status" && msg.type !== "compile:log" && msg.type !== "compile:done") return;
+    // Every compile message carries its jobId; route it to whichever tab
+    // started that job (it may not be the currently active one).
+    const jobId = msg.type === "compile:done" ? msg.result.jobId : msg.jobId;
+    const idx = tabsRef.current.findIndex((t) => t.jobId === jobId);
+    if (idx === -1) return;
     if (msg.type === "compile:status") {
-      setStatus(msg.state);
+      setTabs((prev) => prev.map((t, i) => (i === idx ? { ...t, status: msg.state } : t)));
     } else if (msg.type === "compile:log") {
-      setLogs((prev) => [...prev.slice(-500), msg.entry]);
+      setTabs((prev) =>
+        prev.map((t, i) => (i === idx ? { ...t, logs: [...t.logs.slice(-500), msg.entry] } : t)),
+      );
     } else if (msg.type === "compile:done") {
-      setStatus(msg.result.state);
-      setLogs([...msg.result.errors, ...msg.result.warnings]);
-      jobRef.current = null;
-      if (msg.result.pdfUrl) setPdfUrl(msg.result.pdfUrl);
-      // Collapse the log panel automatically on a clean compile.
-      if (msg.result.errors.length === 0 && msg.result.warnings.length === 0) setShowLogs(false);
-      const main = projectRef.current?.mainFile;
-      if (main) refreshDocCount(main);
+      setTabs((prev) =>
+        prev.map((t, i) =>
+          i === idx
+            ? {
+                ...t,
+                status: msg.result.state,
+                logs: [...msg.result.errors, ...msg.result.warnings],
+                // jobId stays set after the compile finishes (not just while
+                // running) — it's how the Download button knows which build to
+                // export, and a later recompile overwrites it with the new job's
+                // id regardless.
+                pdfUrl: msg.result.pdfUrl ?? t.pdfUrl,
+              }
+            : t,
+        ),
+      );
+      // Collapse the log panel automatically on a clean compile of the tab
+      // you're actually looking at (a background tab finishing shouldn't).
+      if (idx === activeTabRef.current && msg.result.errors.length === 0 && msg.result.warnings.length === 0) {
+        setShowLogs(false);
+      }
+      // Refresh word count for whichever document just finished compiling
+      // (not necessarily the active tab — a background tab can finish too).
+      const doneFile = tabsRef.current[idx]?.file;
+      if (doneFile) refreshDocCount(doneFile);
     }
   };
 
@@ -154,8 +221,13 @@ export default function App() {
     setSelCount(null);
   }
 
-  function refreshDocCount(mainFile: string) {
-    api.wordcountDoc(mainFile).then(setDocCount).catch(() => setDocCount(null));
+  /** Word count is per-document (independent of compilation) — refresh
+   *  whichever tab matches `file`, so a background tab's count doesn't
+   *  clobber the one you're currently looking at. */
+  function refreshDocCount(file: string) {
+    api.wordcountDoc(file)
+      .then((r) => setTabs((prev) => prev.map((t) => (t.file === file ? { ...t, docCount: r } : t))))
+      .catch(() => setTabs((prev) => prev.map((t) => (t.file === file ? { ...t, docCount: null } : t))));
   }
 
   const onEditorChange = (value: string) => {
@@ -165,8 +237,11 @@ export default function App() {
       if (activePath) {
         api.saveFile(activePath, value)
           .then(() => {
-            const main = projectRef.current?.mainFile;
-            if (main) refreshDocCount(main);
+            // Refresh the ACTIVE tab's count, not just activePath's own file:
+            // editing an \input'd subfile (e.g. abstract.tex) changes the
+            // enclosing document's total, not a count for abstract.tex itself.
+            const activeFile = tabsRef.current[activeTabRef.current]?.file;
+            if (activeFile) refreshDocCount(activeFile);
           })
           .catch(() => {});
       }
@@ -185,32 +260,63 @@ export default function App() {
   };
 
   const recompile = async (cleanBuild: boolean) => {
-    if (!project || status === "running" || status === "queued") return;
+    const tab = tabs[activeTab];
+    if (!project || !tab || tab.status === "running" || tab.status === "queued") return;
     if (activePath) await api.saveFile(activePath, content).catch(() => {});
-    setLogs([]);
-    setStatus("queued");
+    setTabs((prev) => prev.map((t, i) => (i === activeTab ? { ...t, logs: [], status: "queued" } : t)));
     setShowLogs(true);
     try {
-      const { jobId } = await api.compile({ mainFile: project.mainFile, engine, cleanBuild });
-      jobRef.current = jobId;
+      const { jobId } = await api.compile({ mainFile: tab.file, engine, cleanBuild });
+      setTabs((prev) => prev.map((t, i) => (i === activeTab ? { ...t, jobId } : t)));
     } catch (e) {
-      setStatus("error");
-      setLogs([{ severity: "error", message: String(e) }]);
+      setTabs((prev) =>
+        prev.map((t, i) =>
+          i === activeTab ? { ...t, status: "error", logs: [{ severity: "error", message: String(e) }] } : t,
+        ),
+      );
     }
   };
 
   const stopCompile = () => {
-    if (jobRef.current) api.stopCompile(jobRef.current).catch(() => {});
+    const jobId = tabs[activeTab]?.jobId;
+    if (jobId) api.stopCompile(jobId).catch(() => {});
+  };
+
+  const addTab = (file: string) => {
+    setTabs((prev) => [
+      ...prev,
+      { file, label: baseNoExt(file), status: "idle" as Status, logs: [], pdfUrl: null, jobId: null, docCount: null },
+    ]);
+    setActiveTab(tabs.length);
+    // Word count doesn't need a compile — texcount runs on source directly.
+    refreshDocCount(file);
+  };
+
+  const closeTab = (i: number) => {
+    if (tabs.length <= 1) return;
+    setTabs((prev) => prev.filter((_, idx) => idx !== i));
+    setActiveTab((prev) => {
+      if (i < prev) return prev - 1;
+      if (i === prev) return Math.min(prev, tabs.length - 2);
+      return prev;
+    });
   };
 
   const forwardSync = async () => {
     if (!project) return;
-    const res = await api.syncForward(activePath || project.mainFile, cursor.line, cursor.col);
+    const tab = tabs[activeTab];
+    const res = await api.syncForward(
+      activePath || project.mainFile,
+      cursor.line,
+      cursor.col,
+      tab ? baseNoExt(tab.file) : undefined,
+    );
     if (res) pdfRef.current?.highlight(res.page, res.x, res.y);
   };
 
   const inverseSync = async (page: number, x: number, y: number) => {
-    const res = await api.syncInverse(page, x, y);
+    const tab = tabs[activeTab];
+    const res = await api.syncInverse(page, x, y, tab ? baseNoExt(tab.file) : undefined);
     if (!res) return;
     setLeftView("code");
     if (res.file !== activePath) await openFile(res.file).catch(() => {});
@@ -218,24 +324,49 @@ export default function App() {
     setTimeout(() => editorRef.current?.scrollToLine(res.line), 50);
   };
 
+  /** Copies the active tab's compiled PDF next to its .tex source; returns the saved path. */
+  const exportPdf = async (): Promise<string> => {
+    const tab = tabs[activeTab];
+    if (!tab?.jobId) throw new Error("No compiled PDF to save yet");
+    const { path } = await api.exportPdf(tab.jobId, tab.file);
+    return path;
+  };
+
   // ---- open-folder dialog ----
   const showOpenDialog = async () => {
     setOpenError("");
     setShowOpen(true);
     api.listProjects().then(setProjList).catch(() => setProjList(null));
+    void loadBrowse(browse?.dir);
+  };
+
+  /** Load the folder picker's listing for `dir` (undefined = home directory). */
+  const loadBrowse = async (dir?: string) => {
+    setBrowseError("");
+    try {
+      setBrowse(await api.browseFs(dir));
+    } catch (e) {
+      setBrowseError(String((e as Error).message ?? e));
+    }
   };
 
   const openFolder = async (dir: string) => {
     setOpenError("");
-    // Open the tab synchronously (still inside the click's user gesture) —
-    // window.open after an await gets popup-blocked. Point it at the project
-    // once the backend has registered the folder.
-    const tab = window.open("", "_blank");
+    // Installed as a standalone app (Chrome's "Install page as app…"), there's
+    // no tab strip to hold a second project — and window.open() there breaks
+    // out into a regular browser tab instead of another app window, which is
+    // the opposite of what "installed as an app" is for. Just navigate the
+    // window we're already in. In a normal browser tab, open the tab
+    // synchronously (still inside the click's user gesture — window.open
+    // after an await gets popup-blocked) and point it at the project once the
+    // backend has registered the folder.
+    const standalone = window.matchMedia("(display-mode: standalone)").matches;
+    const tab = standalone ? null : window.open("", "_blank");
     try {
       const { id } = await api.openProject(dir);
       const url = `${location.origin}${location.pathname}?p=${encodeURIComponent(id)}`;
       if (tab) tab.location.href = url;
-      else window.location.href = url; // popup blocked anyway → reuse this tab
+      else window.location.href = url; // standalone, or the popup got blocked → reuse this window
       setShowOpen(false);
       setOpenPath("");
     } catch (e) {
@@ -246,15 +377,15 @@ export default function App() {
 
   // Compile diagnostics for the file open in the editor (gutter + squiggles).
   const diagnostics = useMemo<EditorDiagnostic[]>(() => {
-    const main = project?.mainFile;
+    const tabFile = tabs[activeTab]?.file;
     return logs
-      .filter((l) => l.line !== undefined && (l.file ? l.file === activePath : activePath === main))
+      .filter((l) => l.line !== undefined && (l.file ? l.file === activePath : activePath === tabFile))
       .map((l) => ({
         line: l.line as number,
         severity: l.severity === "error" ? "error" as const : "warning" as const,
         message: l.message,
       }));
-  }, [logs, activePath, project]);
+  }, [logs, activePath, tabs, activeTab]);
 
   const onLogClick = async (l: LogEntry) => {
     if (!l.line) return;
@@ -307,7 +438,12 @@ export default function App() {
           {displayTitle}
         </div>
         <button onClick={showOpenDialog} title="Open another project folder in a new tab">📂 Open…</button>
-        <button className="primary" onClick={() => recompile(false)} disabled={compiling} title="Save & compile (⌘S / ⌘↵)">
+        <button
+          className="primary"
+          onClick={() => recompile(false)}
+          disabled={compiling}
+          title={`Save & compile ${activeDoc?.label ?? ""} (⌘S / ⌘↵)`}
+        >
           {compiling ? "Compiling…" : "▶ Recompile"}
         </button>
         {compiling && (
@@ -410,7 +546,26 @@ export default function App() {
               }
               second={
                 <div className="preview-col">
-                  <PdfView ref={pdfRef} url={pdfUrl} onInverse={inverseSync} />
+                  <DocTabs
+                    tabs={tabs.map((t) => ({ file: t.file, label: t.label, status: t.status }))}
+                    activeIndex={activeTab}
+                    addable={(project?.documents ?? []).filter((d) => !tabs.some((t) => t.file === d))}
+                    onSelect={setActiveTab}
+                    onClose={closeTab}
+                    onAdd={addTab}
+                  />
+                  {/* Remount per tab: a stale-doc bug otherwise leaves the
+                      previous tab's rendered pages on screen when switching
+                      to a tab with no PDF yet. Each tab gets its own
+                      independent zoom/scroll state as a side effect, which
+                      is arguably more correct than sharing one. */}
+                  <PdfView
+                    key={activeDoc?.file ?? "none"}
+                    ref={pdfRef}
+                    url={pdfUrl}
+                    onInverse={inverseSync}
+                    onExport={exportPdf}
+                  />
                 </div>
               }
             />
@@ -420,7 +575,9 @@ export default function App() {
         {/* right-docked panels */}
         {(showReadAloud || showWordPanel) && (
           <aside className="rightdock">
-            {showWordPanel && <WordCountPanel result={docCount} onClose={() => setShowWordPanel(false)} />}
+            {showWordPanel && (
+              <WordCountPanel result={docCount} label={activeDoc?.label} onClose={() => setShowWordPanel(false)} />
+            )}
             {showReadAloud && (
               <ReadAloud
                 ref={readAloudRef}
@@ -444,9 +601,53 @@ export default function App() {
               <button className="link" onClick={() => setShowOpen(false)}>close</button>
             </div>
             <p className="muted modal-hint">
-              Each folder opens in its own browser tab. Paths are on the machine running the
-              OffLeaf backend; <code>~</code> expands to your home directory.
+              Each folder opens in its own browser tab. Browse to it below, or type a path;{" "}
+              <code>~</code> expands to your home directory.
             </p>
+
+            <div className="browse-bar">
+              <button
+                className="link"
+                onClick={() => browse?.parent && void loadBrowse(browse.parent)}
+                disabled={!browse?.parent}
+                title="Go up one folder"
+              >
+                ⬆ Up
+              </button>
+              <button className="link" onClick={() => void loadBrowse()} title="Jump to your home folder">
+                🏠 Home
+              </button>
+              <span className="browse-path" title={browse?.dir}>{browse?.dir ?? "…"}</span>
+              <button
+                className="primary"
+                disabled={!browse}
+                onClick={() => browse && void openFolder(browse.dir)}
+                title="Open the folder shown above"
+              >
+                Open this folder
+              </button>
+            </div>
+            {browseError && <div className="modal-error">{browseError}</div>}
+            <div className="browse-list">
+              {browse && browse.entries.length === 0 && (
+                <div className="muted browse-empty">No subfolders here.</div>
+              )}
+              {browse?.entries
+                .filter((e) => !openPath.trim() || e.name.toLowerCase().includes(openPath.trim().toLowerCase()))
+                .map((e) => (
+                  <button
+                    key={e.name}
+                    className="modal-item"
+                    onClick={() => void loadBrowse(`${browse.dir.replace(/\/$/, "")}/${e.name}`)}
+                    title={e.hasTex ? "Contains .tex files" : undefined}
+                  >
+                    📁 {e.name}
+                    {e.hasTex && <span className="tex-flag">tex</span>}
+                  </button>
+                ))}
+            </div>
+
+            <div className="modal-sub">Or open by path</div>
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -455,9 +656,8 @@ export default function App() {
             >
               <div className="modal-row">
                 <input
-                  autoFocus
                   type="text"
-                  placeholder="~/papers/my-manuscript"
+                  placeholder="~/papers/my-manuscript (also filters the list above)"
                   value={openPath}
                   onChange={(e) => setOpenPath(e.target.value)}
                 />
@@ -479,7 +679,12 @@ export default function App() {
               <>
                 <div className="modal-sub">Recent</div>
                 {projList.recent.map((r) => (
-                  <button key={r} className="modal-item" onClick={() => void openFolder(r)} title={r}>
+                  <button
+                    key={r}
+                    className="modal-item"
+                    onClick={() => void loadBrowse(r)}
+                    title={`Browse from ${r}`}
+                  >
                     🕘 <span className="muted">{r}</span>
                   </button>
                 ))}
@@ -517,7 +722,7 @@ export default function App() {
       {/* ---------------- status bar ---------------- */}
       <footer className="statusbar">
         <span className={`pill ${status}`}>{status}</span>
-        <WordCountBar doc={docCount} selection={selCount} />
+        <WordCountBar doc={docCount} selection={selCount} label={activeDoc?.label} />
         <div className="spacer" />
         <button className="link" onClick={() => setShowLogs((v) => !v)}>
           {errorCount ? `${errorCount} errors` : "log"}

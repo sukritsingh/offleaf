@@ -80,9 +80,10 @@ npm run dev          # starts the backend + Vite dev server together
 Then open the printed URL (the Vite dev server, http://localhost:5173). The dev server
 proxies `/api` and `/ws` to the backend on port 3000.
 
-**Point it at your paper** (full details in [USAGE.md](./USAGE.md)): the backend opens the
-bundled `sample/` project by default. Either use the **📂 Open…** toolbar button to open any
-folder in a new browser tab, or launch the backend against a folder directly:
+**Point it at your paper** (full details in [USAGE.md](./USAGE.md)): with no arguments the
+backend reopens whichever project you used most recently (bundled `sample/` the very first
+time). Either use the **📂 Open…** toolbar button to open any folder in a new browser tab, or
+launch the backend against a folder directly:
 
 ```bash
 # build the client once, then serve everything from the backend on :3000
@@ -94,6 +95,23 @@ OFFLEAF_PROJECT=/path/to/your/paper npm start   # …or env var
 
 Anything you edit is saved straight to that folder — it stays a normal LaTeX project you can
 also open in Overleaf or VS Code.
+
+---
+
+## Running it as an app (optional, macOS)
+
+Two independent pieces, mix and match:
+
+- **A standalone window, no browser chrome.** The page ships a web manifest + icon
+  (`client/public/`), so it's installable like any other web app: open http://localhost:3000,
+  then Chrome/Edge → ⋮ menu → *Cast, save, and share* → *Install page as app…*. You get a Dock
+  icon and its own window, launchable from Spotlight/Raycast/Dock like a native app.
+- **A launcher you can double-click** instead of typing `npm start` in a terminal. It starts
+  the backend if it isn't already running, waits for it to come up, then opens it — see
+  `deploy/OffLeaf.applescript` (comment at the top has the one-line `osacompile` build command
+  and where to put the result). There's no always-on background service — the backend only
+  runs while you're actually using it (or until you quit/restart your Mac), unlike the always-on
+  setup used for the `todo` app.
 
 ---
 

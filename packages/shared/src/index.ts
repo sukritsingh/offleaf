@@ -31,6 +31,12 @@ export interface ProjectInfo {
   /** Local TeX distribution banner, e.g. "TeX Live 2025" or "unknown". */
   texDistribution: string;
   tree: FileNode;
+  /**
+   * Root-level .tex files that look like standalone documents (main.tex by
+   * convention, or anything with \documentclass) — candidates for the PDF
+   * preview's "+" add-tab picker, e.g. a main manuscript plus si_figures.tex.
+   */
+  documents: string[];
 }
 
 export interface FileContents {
@@ -186,6 +192,21 @@ export interface ProjectsListing {
   open: ProjectRef[];
   /** Recently opened folders from previous sessions (absolute paths). */
   recent: string[];
+}
+
+export interface FsBrowseEntry {
+  name: string;
+  /** True if this subfolder directly contains a .tex file (likely a project). */
+  hasTex: boolean;
+}
+
+export interface FsBrowseResult {
+  /** Absolute, resolved path of the directory being browsed. */
+  dir: string;
+  /** Absolute path one level up, or null if `dir` is the filesystem root. */
+  parent: string | null;
+  /** Subdirectories of `dir`, hidden (dotfile) folders excluded. */
+  entries: FsBrowseEntry[];
 }
 
 // ----------------------------------------------------------------------------

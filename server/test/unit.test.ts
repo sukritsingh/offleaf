@@ -6,19 +6,25 @@
  * registry, latexmk log parsing, texcount output parsing, LaTeX stripping /
  * selection counting, and narration extraction.
  */
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 process.env.OFFLEAF_PROJECT = path.join(here, "fixture");
+// Registering projects below writes to the recent-projects list — keep that
+// off the real machine's ~/.config/offleaf/recent.json.
+process.env.OFFLEAF_CONFIG_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "offleaf-config-"));
 
-const { initDefaultProject, safeResolve, registerProject, projectRoot, listProjects } =
+const { initDefaultProject, safeResolve, registerProject, projectRoot, listProjects, resolveDefaultProject } =
   await import("../src/config.js");
 initDefaultProject();
 
 const { parseLog } = await import("../src/services/compile.js");
 const { parseTexcount, stripLatex, selectionCount } = await import("../src/services/wordcount.js");
 const { extractNarration } = await import("../src/services/narration.js");
+const { browseDir } = await import("../src/services/browse.js");
 
 let failures = 0;
 function check(name: string, cond: boolean): void {
@@ -59,6 +65,47 @@ check("a file (not a dir) is rejected",
   throws(() => registerProject(path.join(fixtureRoot, "paper.tex"))));
 check("listProjects includes the boot project as default",
   listProjects().some((p) => p.isDefault && p.root === fixtureRoot));
+
+// ---------------------------------------------------------------------------
+console.log("--- default-project priority (CLI arg > env > most recent > sample) ---");
+check("falls back to the bundled sample when nothing else is set",
+  resolveDefaultProject(undefined, undefined, []).endsWith(`${path.sep}sample`));
+check("falls back to the most recently opened project over the sample",
+  resolveDefaultProject(undefined, undefined, ["/recent/paper", "/older/paper"]) === "/recent/paper");
+check("OFFLEAF_PROJECT wins over the most recently opened project",
+  resolveDefaultProject(undefined, "/env/paper", ["/recent/paper"]) === "/env/paper");
+check("a CLI argument wins over OFFLEAF_PROJECT and recents",
+  resolveDefaultProject("/cli/paper", "/env/paper", ["/recent/paper"]) === "/cli/paper");
+
+// ---------------------------------------------------------------------------
+console.log("--- folder picker (browseDir) ---");
+const browseRoot = fs.mkdtempSync(path.join(os.tmpdir(), "offleaf-browse-"));
+fs.mkdirSync(path.join(browseRoot, "with-tex"));
+fs.writeFileSync(path.join(browseRoot, "with-tex", "main.tex"), "");
+fs.mkdirSync(path.join(browseRoot, "without-tex"));
+fs.writeFileSync(path.join(browseRoot, "without-tex", "notes.txt"), "");
+fs.mkdirSync(path.join(browseRoot, ".hidden"));
+fs.writeFileSync(path.join(browseRoot, "not-a-folder.txt"), "");
+
+const browsed = await browseDir(browseRoot);
+check("resolves the requested directory", browsed.dir === browseRoot);
+check("reports the parent directory", browsed.parent === path.dirname(browseRoot));
+check("lists subdirectories, sorted", browsed.entries.map((e) => e.name).join(",") === "with-tex,without-tex");
+check("excludes hidden (dotfile) folders", !browsed.entries.some((e) => e.name === ".hidden"));
+check("excludes plain files", !browsed.entries.some((e) => e.name === "not-a-folder.txt"));
+check("flags a folder that directly contains a .tex file",
+  browsed.entries.find((e) => e.name === "with-tex")?.hasTex === true);
+check("does not flag a folder without .tex files",
+  browsed.entries.find((e) => e.name === "without-tex")?.hasTex === false);
+
+const browsedHome = await browseDir("~");
+check("expands ~ to the home directory", browsedHome.dir === os.homedir());
+
+const browsedRoot = await browseDir("/");
+check("the filesystem root has no parent", browsedRoot.parent === null);
+
+check("rejects a directory that doesn't exist",
+  await browseDir("/no/such/dir/anywhere").then(() => false, () => true));
 
 // ---------------------------------------------------------------------------
 console.log("--- latexmk/pdflatex log parsing ---");
@@ -107,8 +154,10 @@ check("total words parsed", wc.total.wordsInText === 188);
 check("headers/captions/math totals parsed",
   wc.total.wordsInHeaders === 14 && wc.total.wordsInCaptions === 3 &&
   wc.total.mathInline === 14 && wc.total.mathDisplay === 2 && wc.total.floats === 1);
-check("per-section rows parsed (excluding _top_)", wc.sections.length === 4);
-check("section words parsed", wc.sections[0].title === "Introduction" && wc.sections[0].words === 40);
+check("per-section rows parsed, plus front matter", wc.sections.length === 5);
+check("_top_ surfaced as Front matter, listed first",
+  wc.sections[0].title === "Front matter" && wc.sections[0].words === 46);
+check("section words parsed", wc.sections[1].title === "Introduction" && wc.sections[1].words === 40);
 check("subsections indented as outline",
   wc.sections.some((s) => s.title === "  Umbrella sampling"));
 
